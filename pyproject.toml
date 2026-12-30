@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "runcove-crewai"   # the published name: this line is the only place it is set
+version = "0.1.0"
+description = "Give CrewAI agents a Cove VM to work in"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11,<3.14"   # CrewAI's own upper limit
+dependencies = ["crewai>=1.15.54,<2", "runcove-sdk>=0.3.1,<0.4"]
+
+[project.urls]
+Homepage = "https://github.com/runcove/crewai-cove"
+Source = "https://github.com/runcove/crewai-cove"
+Issues = "https://github.com/runcove/crewai-cove/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/runcove_crewai"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "tests", "examples", "README.md", "LICENSE", "pyproject.toml", "requirements-dev.in", "requirements-dev.lock"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "examples"]
+filterwarnings = ["ignore::DeprecationWarning:crewai.*"]  # its own, about its own code
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+mypy_path = ["src", "examples"]
+files = ["src", "examples", "tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "RUF"]
+
+[[tool.mypy.overrides]]
+module = "numpy.*"  # its type stubs need Python 3.12, and this package is checked for 3.11
+follow_imports = "skip"
+follow_imports_for_stubs = true
