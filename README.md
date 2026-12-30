@@ -39,7 +39,7 @@ folder, with the version you have in place of `3.13`:
 
 ```sh
 python3.13 -m venv .venv
-.venv/bin/pip install --require-hashes --only-binary :all: -r requirements-dev.lock
+.venv/bin/pip install --require-hashes --only-binary :all: --no-deps -r requirements-dev.lock
 .venv/bin/pip install --no-deps --no-build-isolation .
 ```
 
