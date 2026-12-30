@@ -25,7 +25,8 @@ with cove_tools(cpus=2) as tools:
     print(Crew(agents=[engineer], tasks=[task]).kickoff())
 ```
 
-Once a version is released, `pip install runcove-crewai` installs it. Until then, install it from a clone, as below.
+`pip install runcove-crewai` installs the newest version on the [releases page](https://github.com/runcove/crewai-cove/releases).
+If that page is still empty, or to try the example below, install from a clone.
 
 ## Try it
 
@@ -33,7 +34,8 @@ This works on Linux and on Macs with Apple silicon (**macOS 15 or newer**). You 
 CrewAI does not run on 3.14 or newer yet. If you have none of the three, get one from
 [python.org](https://www.python.org/downloads/) or, on a Mac, with `brew install python@3.13`.
 
-**1. Install.** From a clone, in this README's folder, with the version you have in place of `3.13`:
+**1. Install.** From a clone of [the repository](https://github.com/runcove/crewai-cove), in this README's
+folder, with the version you have in place of `3.13`:
 
 ```sh
 python3.13 -m venv .venv
