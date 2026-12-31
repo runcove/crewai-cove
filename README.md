@@ -25,8 +25,8 @@ with cove_tools(cpus=2) as tools:
     print(Crew(agents=[engineer], tasks=[task]).kickoff())
 ```
 
-`pip install runcove-crewai` installs the newest version on the [releases page](https://github.com/runcove/crewai-cove/releases).
-If that page is still empty, or to try the example below, install from a clone.
+Once a version is on the [releases page](https://github.com/runcove/crewai-cove/releases), `pip install runcove-crewai` installs it.
+Until then the package is not on PyPI: install it from a clone, as below. The example needs a clone too.
 
 ## Try it
 
