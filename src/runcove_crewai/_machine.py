@@ -21,7 +21,7 @@ from cove_sdk import (
     VmFileNotFoundError,
 )
 
-from ._vm import may_have_run, when_awake
+from ._vm import ANSWER_TIMEOUT_S, may_have_run, when_awake
 
 T = TypeVar("T")
 
@@ -116,7 +116,8 @@ class Machine:
 
         def start(real: str) -> tuple[bytes, int]:
             data = bytearray()
-            with self._cove.vms.files.download(self.name, real) as download:
+            files = self._cove.vms.files
+            with files.download(self.name, real, timeout=ANSWER_TIMEOUT_S) as download:
                 for chunk in download:
                     data += chunk
                     if len(data) >= limit:
@@ -129,7 +130,7 @@ class Machine:
         target = self.path(path)
 
         def upload(real: str) -> None:
-            self._cove.vms.files.upload(self.name, real, data)
+            self._cove.vms.files.upload(self.name, real, data, timeout=ANSWER_TIMEOUT_S)
 
         try:
             self._on_file(target, upload)

@@ -43,6 +43,10 @@ class Vm:
     state: str = "creating"
     cut_next: bool = False
     """Lose the connection after the next command's first output."""
+    no_wake: str = ""
+    """Why Cove will not wake it when it is hibernated, in Cove's words."""
+    sync_pending: int = 0
+    """So many starts and wakes are refused because Cove still stores the disk."""
 
 
 @dataclass
@@ -58,7 +62,9 @@ class StandInCove:
     deleted: list[str] = field(default_factory=list)
     calls: list[Call] = field(default_factory=list)
     new_vm_state: str = "running"
-    _faults: list[tuple[str, str, httpx.Response]] = field(default_factory=list)
+    wake_first: bool = False
+    """Someone wakes the VM just before the next wake arrives, which Cove then refuses."""
+    _faults: list[tuple[str, str, httpx.Response | None]] = field(default_factory=list)
     _clients: list[CoveClient] = field(default_factory=list)
 
     def client(self) -> CoveClient:
@@ -72,6 +78,15 @@ class StandInCove:
         """Refuse the next ``method`` call whose path ends in ``ending``."""
         named = {name.replace("_", "-"): value for name, value in headers.items()}
         self._faults.append((method, ending, _error(status, code, named)))
+
+    def deny_next(self, method: str, ending: str, reason: dict[str, Any]) -> None:
+        """Refuse as Cove does for want of quota or room: numbers, and no message."""
+        denied = httpx.Response(409, json=reason, headers=_HEADERS)
+        self._faults.append((method, ending, denied))
+
+    def go_silent(self, method: str, ending: str) -> None:
+        """Never answer the next such call: a caller's time limit is over at once."""
+        self._faults.append((method, ending, None))
 
     def execs(self) -> list[dict[str, Any]]:
         return [call.body for call in self.calls if call.path.endswith("/exec")]
@@ -102,7 +117,11 @@ class StandInCove:
         for fault in self._faults:
             if fault[0] == request.method and path.endswith(fault[1]):
                 self._faults.remove(fault)
-                return fault[2]
+                if fault[2] is not None:
+                    return fault[2]
+                if request.extensions["timeout"]["read"] is None:
+                    raise AssertionError("this call would wait for good")
+                raise httpx.ReadTimeout("", request=request)
         if path == "/api/vms" and request.method == "POST":
             if body["name"] in self.vms:
                 return _error(409, "vm_name_taken")
@@ -118,6 +137,15 @@ class StandInCove:
             return httpx.Response(202, headers=_HEADERS)
         if not action:
             return self._get(vm)
+        if action == "wake" and vm.state == "hibernated":
+            if vm.sync_pending:
+                vm.sync_pending -= 1
+                why = f"conflict: VM {vm.name}: sync pending to remote storage"
+                return _error(409, "invalid_state_transition", message=why)
+            if vm.no_wake:
+                return _error(409, "invalid_state_transition", message=vm.no_wake)
+            if self.wake_first:
+                vm.state = "running"
         if vm.state == {"resume": "paused", "wake": "hibernated"}.get(action):
             vm.state = "running"
             return httpx.Response(204 if action == "wake" else 200, headers=_HEADERS)
@@ -257,7 +285,8 @@ def _event(kind: str, data: object) -> bytes:
     return f"event: {kind}\ndata: {json.dumps(data)}\n\n".encode()
 
 
-def _error(status: int, code: str, headers: dict[str, str] | None = None) -> httpx.Response:
-    return httpx.Response(
-        status, json={"code": code, "message": code}, headers={**_HEADERS, **(headers or {})}
-    )
+def _error(
+    status: int, code: str, headers: dict[str, str] | None = None, message: str = ""
+) -> httpx.Response:
+    body = {"code": code, "message": message or code}
+    return httpx.Response(status, json=body, headers={**_HEADERS, **(headers or {})})

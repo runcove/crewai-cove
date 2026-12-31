@@ -6,12 +6,14 @@ import asyncio
 import json
 from typing import Any
 
+import pytest
+from conftest import NO_WAKE
 from crewai import Agent, Crew, Task
 from crewai.llms.base_llm import BaseLLM
 from pydantic import Field
 from stand_in import StandInCove
 
-from runcove_crewai import cove_tools
+from runcove_crewai import _vm, cove_tools
 
 APPEND = {"command": "echo again >> log; wc -l < log"}
 
@@ -75,6 +77,20 @@ def test_an_async_crew(server: StandInCove) -> None:
     model = Model(model="scripted", steps=[APPEND])
     assert crew(server, model, in_async=True) == "done"
     assert "Exit code 0." in model.seen[-1]
+
+
+def test_the_model_is_told_in_coves_words_why_the_vm_cannot_be_woken(
+    server: StandInCove, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_vm, "_WAKE_TIMEOUT_S", 1.0)
+    model = Model(model="scripted", steps=[APPEND])
+    with cove_tools(cove=server.client()) as tools:
+        for vm in server.vms.values():
+            vm.state, vm.no_wake = "hibernated", NO_WAKE
+        agent = Agent(role="Engineer", goal="Work", backstory="Careful.", tools=tools, llm=model)
+        task = Task(description="Count.", expected_output="A number", agent=agent)
+        assert str(Crew(agents=[agent], tasks=[task]).kickoff()) == "done"
+    assert NO_WAKE in model.seen[-1]
 
 
 def test_the_same_command_twice_runs_twice(server: StandInCove) -> None:

@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from cove_sdk import CoveAPIError, CoveConfigError, CoveError
+from conftest import NO_WAKE
+from cove_sdk import ConflictError, CoveAPIError, CoveConfigError, CoveError
 from stand_in import StandInCove
 
 from runcove_crewai import _vm, cove_tools
@@ -68,6 +69,109 @@ def test_a_command_whose_vm_could_not_be_woken_did_not_run(server: StandInCove) 
         server.fail_next("POST", "/resume", 500, "internal")
         answer = str(tools[0].run(command="true"))
     assert "did not run" in answer and "may have run" not in answer
+
+
+@pytest.mark.parametrize(("state", "call"), [("paused", "/resume"), ("hibernated", "/wake")])
+def test_a_wake_refused_for_want_of_room_says_so_at_once(
+    server: StandInCove, monkeypatch: pytest.MonkeyPatch, state: str, call: str
+) -> None:
+    monkeypatch.setattr(_vm, "_WAKE_TIMEOUT_S", 1.0)
+    vm = server.add_vm("mine")
+    reason = {"code": "ram_headroom_exceeded", "requested_mb": 4096, "headroom_mb": 512}
+    with cove_tools("mine", cove=server.client()) as tools:
+        vm.state = state
+        server.deny_next("POST", call, reason)
+        answer = str(tools[0].run(command="true"))
+    assert "did not run" in answer and "ram_headroom_exceeded" in answer
+    assert vm.state == state
+
+
+def test_a_wake_that_someone_else_was_quicker_with_is_fine(server: StandInCove) -> None:
+    vm = server.add_vm("mine")
+    with cove_tools("mine", cove=server.client()) as tools:
+        vm.state = "paused"
+        server.fail_next("POST", "/resume", 409, "invalid_state_transition")
+        assert tools[0].run(command="echo x") == "Exit code 0.\nx\n"
+
+
+def test_a_vm_that_cove_will_not_wake_is_told_at_once_in_its_words(
+    server: StandInCove, monkeypatch: pytest.MonkeyPatch, waits: list[float]
+) -> None:
+    monkeypatch.setattr(_vm, "_WAKE_TIMEOUT_S", 1.0)
+    vm = server.add_vm("mine")
+    with cove_tools("mine", cove=server.client()) as tools:
+        run, _, files = tools
+        vm.state, vm.no_wake = "hibernated", NO_WAKE
+        answer = str(run.run(command="true"))
+        assert "did not run" in answer and NO_WAKE in answer
+        assert waits == [1.0, 1.0]
+        assert NO_WAKE in str(files.run(action="read", path="n"))
+    with pytest.raises(ConflictError) as caught, cove_tools("mine", cove=server.client()):
+        pass
+    assert NO_WAKE in str(caught.value) and vm.state == "hibernated"
+    assert sum(call.path.endswith("/wake") for call in server.calls) == 6
+
+
+def test_a_vm_whose_disk_cove_still_stores_is_waited_for(
+    server: StandInCove, waits: list[float]
+) -> None:
+    vm = server.add_vm("mine")
+    with cove_tools("mine", cove=server.client()) as tools:
+        vm.state, vm.sync_pending = "hibernated", 4
+        waits.clear()
+        assert tools[0].run(command="echo x") == "Exit code 0.\nx\n"
+    assert waits == [2.0] * 4 and vm.sync_pending == 0
+
+
+def test_a_disk_that_cove_does_not_get_stored_ends_at_the_limit_in_its_words(
+    server: StandInCove, monkeypatch: pytest.MonkeyPatch, waits: list[float]
+) -> None:
+    monkeypatch.setattr(_vm, "_WAKE_TIMEOUT_S", 0.5)
+    vm = server.add_vm("mine", "hibernated")
+    vm.sync_pending = 10**9
+    with pytest.raises(ConflictError, match="VM mine: sync pending to remote storage"):
+        _vm.wake_vm(server.client(), "mine")
+    assert len(waits) > 2 and vm.state == "hibernated"
+
+
+def test_a_disk_that_waits_for_a_missing_image_is_no_short_wait(
+    server: StandInCove, waits: list[float]
+) -> None:
+    vm = server.add_vm("mine", "hibernated")
+    vm.no_wake = (
+        "conflict: VM mine: sync pending to remote storage: the image it was made from (img) "
+        "cannot be found or used here now; try again once it is back"
+    )
+    with (
+        pytest.raises(ConflictError, match="once it is back"),
+        cove_tools("mine", cove=server.client()),
+    ):
+        pass
+    assert waits == [1.0, 1.0]
+
+
+def test_a_vm_that_someone_else_wakes_at_the_same_moment_is_used(server: StandInCove) -> None:
+    vm = server.add_vm("mine")
+    with cove_tools("mine", cove=server.client()) as tools:
+        vm.state = "hibernated"
+        server.wake_first = True
+        assert tools[0].run(command="echo x") == "Exit code 0.\nx\n"
+        vm.state = "hibernated"  # refused, and still hibernated at the next look
+        server.wake_first = False
+        server.fail_next("POST", "/wake", 409, "invalid_state_transition")
+        assert tools[0].run(command="echo x") == "Exit code 0.\nx\n"
+
+
+def test_a_server_that_goes_silent_does_not_hold_a_file_call(server: StandInCove) -> None:
+    server.add_vm("mine")
+    with cove_tools("mine", cove=server.client()) as tools:
+        files = tools[2]
+        server.go_silent("PUT", "/files")
+        assert "timed out" in str(files.run(action="write", path="n", content="x"))
+        server.go_silent("GET", "/files")
+        assert "timed out" in str(files.run(action="read", path="n"))
+        files.run(action="write", path="n", content="x")
+        assert files.run(action="read", path="n") == "x"
 
 
 def test_your_own_vm_must_be_running(server: StandInCove) -> None:
