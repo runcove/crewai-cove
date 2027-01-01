@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import secrets
@@ -45,6 +46,8 @@ waiting does not help."""
 _SETTLED = ("running", "stopped", "failed", "deleted")
 _NAME_TRIES = 3
 _LATE_CREATE_S = 2.0
+_CLEAN_UP_S = 60.0
+"""How long deleting a VM that did not become ready may take, in all, after the wait for it."""
 
 
 def client_from_env() -> CoveClient:
@@ -88,13 +91,14 @@ def may_have_run(exc: CoveError) -> bool:
     return not (isinstance(exc, NotAwake) or (isinstance(exc, CoveAPIError) and exc.status < 500))
 
 
-def when_free(call: Callable[[], T], *, unavailable: bool = False) -> T:
+def when_free(call: Callable[[], T], *, unavailable: bool = False, until: float = math.inf) -> T:
     """Run ``call``, waiting and trying again while the server says it is busy.
 
     A 429 is refused before anything happens, so it is always safe to repeat. A 503 is repeated
-    only when ``unavailable`` is set, which is for calls that do no harm when they run twice.
+    only when ``unavailable`` is set, which is for calls that do no harm when they run twice. It
+    waits no longer than ``until`` on the monotonic clock.
     """
-    deadline = time.monotonic() + RETRY_BUDGET_S
+    deadline = min(time.monotonic() + RETRY_BUDGET_S, until)
     delay = 0.5
     while True:
         try:
@@ -109,22 +113,37 @@ def when_free(call: Callable[[], T], *, unavailable: bool = False) -> T:
         delay = min(delay * 2, 8.0)
 
 
+def _left(until: float, most: float) -> float:
+    """The time limit of one request in a wait that ends at ``until``: what is left of the wait, but
+    no more than ``most`` and at least a second."""
+    return min(most, max(1.0, until - time.monotonic()))
+
+
 def wake_vm(cove: CoveClient, name: str) -> str:
     """Undo Cove's pause of an idle VM, and answer the state the VM is in after that.
 
     A VM that someone stopped stays stopped. When Cove refuses to wake a hibernated one, its error
-    is passed on.
+    is passed on. All of this ends after ``_WAKE_TIMEOUT_S``, also when the server never answers.
     """
     refusals: list[ConflictError] = []
     pending: ConflictError | None = None  # the last refusal, if the disk was still being stored
     calls = {"paused": cove.vms.resume, "hibernated": cove.vms.wake}
     deadline = time.monotonic() + _WAKE_TIMEOUT_S
     while True:
-        found = when_free(lambda: cove.vms.get(name, timeout=15.0), unavailable=True)
+        try:
+            found = when_free(
+                lambda: cove.vms.get(name, timeout=_left(deadline, 15.0)),
+                unavailable=True,
+                until=deadline,
+            )
+        except (CoveConnectionError, RateLimitError, UnavailableError) as exc:
+            if pending and time.monotonic() >= deadline:
+                raise pending from exc  # why Cove refused says more than a look cut short
+            raise
         state = str(found.state)
         if state in _SETTLED:
             return state
-        if time.monotonic() > deadline:
+        if time.monotonic() >= deadline:
             if pending:
                 raise pending
             return state
@@ -133,7 +152,10 @@ def wake_vm(cove: CoveClient, name: str) -> str:
         pending = None
         if call := calls.get(state):
             try:
-                when_free(lambda call=call: call(name, timeout=ANSWER_TIMEOUT_S))  # type: ignore[misc]
+                when_free(
+                    lambda call=call: call(name, timeout=_left(deadline, ANSWER_TIMEOUT_S)),  # type: ignore[misc]
+                    until=deadline,
+                )
             except ConflictError as exc:
                 if exc.code != "invalid_state_transition":
                     raise  # no room for it, or no quota: the VM stays as it is
@@ -145,7 +167,7 @@ def wake_vm(cove: CoveClient, name: str) -> str:
                     refusals.append(exc)
             else:
                 continue
-        _sleep(2.0 if pending else 1.0)
+        _sleep(min(2.0 if pending else 1.0, max(0.0, deadline - time.monotonic())))
 
 
 def when_awake(
@@ -191,44 +213,58 @@ def _name_refused(exc: CoveAPIError) -> bool:
 def create_vm(
     cove: CoveClient, *, name_prefix: str, ready_timeout: float, request: dict[str, Any]
 ) -> str:
-    """Create a VM and wait until it runs. If anything goes wrong, delete it."""
+    """Create a VM and wait until it runs, both within ``ready_timeout`` seconds.
+
+    If anything goes wrong, delete it. That may take ``_CLEAN_UP_S`` more.
+    """
     name = ""
+    deadline = time.monotonic() + ready_timeout
     for attempt in range(1, _NAME_TRIES + 1):
         name = f"{name_prefix}-{secrets.token_hex(5)}"
         body = {**request, "name": name}
         try:
-            when_free(lambda body=body: cove.vms.create(body, timeout=ANSWER_TIMEOUT_S))  # type: ignore[misc]
+            when_free(
+                lambda body=body: cove.vms.create(body, timeout=_left(deadline, ANSWER_TIMEOUT_S)),  # type: ignore[misc]
+                until=deadline,
+            )
             break
         except CoveAPIError as exc:
             if exc.status >= 500:
-                delete_vm(cove, name, unsure=True)
+                delete_vm(cove, name, unsure=True, within=_CLEAN_UP_S)
             if attempt == _NAME_TRIES or not _name_refused(exc):
                 raise
         except BaseException:
             # The answer was lost or the caller gave up: the VM may exist.
-            delete_vm(cove, name, unsure=True)
+            delete_vm(cove, name, unsure=True, within=_CLEAN_UP_S)
             raise
     try:
-        _wait_until_running(cove, name, ready_timeout)
+        _wait_until_running(cove, name, ready_timeout, deadline)
     except BaseException:
-        delete_vm(cove, name)
+        delete_vm(cove, name, within=_CLEAN_UP_S)
         raise
     logger.info("Created Cove VM %s", name)
     return name
 
 
-def delete_vm(cove: CoveClient, name: str, *, unsure: bool = False) -> None:
+def delete_vm(
+    cove: CoveClient, name: str, *, unsure: bool = False, within: float = math.inf
+) -> None:
     """Delete a VM. A server error is a warning, so that it cannot hide the caller's own error.
 
     ``unsure`` is for a create whose answer is unknown. The server may still be working on it, so
-    a name that it does not know yet is tried once more.
+    a name that it does not know yet is tried once more. ``within`` limits all of it, in seconds.
     """
+    until = time.monotonic() + within
     try:
-        when_free(lambda: cove.vms.delete(name, timeout=ANSWER_TIMEOUT_S), unavailable=True)
+        when_free(
+            lambda: cove.vms.delete(name, timeout=_left(until, ANSWER_TIMEOUT_S)),
+            unavailable=True,
+            until=until,
+        )
     except NotFoundError:
         if unsure:
             _sleep(_LATE_CREATE_S)
-            delete_vm(cove, name)
+            delete_vm(cove, name, within=until - time.monotonic())
         return
     except CoveError as exc:
         logger.warning("could not delete Cove VM %s (%s); its expiry still applies", name, exc)
@@ -236,11 +272,11 @@ def delete_vm(cove: CoveClient, name: str, *, unsure: bool = False) -> None:
     logger.info("Asked Cove to delete VM %s", name)
 
 
-def _wait_until_running(cove: CoveClient, name: str, timeout: float) -> None:
-    deadline = time.monotonic() + timeout
+def _wait_until_running(cove: CoveClient, name: str, timeout: float, deadline: float) -> None:
+    """The last part of a wait of ``timeout`` seconds that ends at ``deadline``."""
     while True:
         try:
-            state = str(cove.vms.get(name, timeout=15.0).state)
+            state = str(cove.vms.get(name, timeout=_left(deadline, 15.0)).state)
             if state == "running":
                 return
             if state == "failed":

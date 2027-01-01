@@ -25,8 +25,7 @@ with cove_tools(cpus=2) as tools:
     print(Crew(agents=[engineer], tasks=[task]).kickoff())
 ```
 
-Once a version is on the [releases page](https://github.com/runcove/crewai-cove/releases), `pip install runcove-crewai` installs it.
-Until then the package is not on PyPI: install it from a clone, as below. The example needs a clone too.
+`pip install runcove-crewai` installs it. To try the example below, install from a clone instead.
 
 ## Try it
 
@@ -136,7 +135,7 @@ You can also build the connection yourself, and close it yourself: `cove_tools(c
 | `team` | none | Charge the VM to a team's quota |
 | `max_lifetime_secs` | 14400 (4 hours) | Cove deletes the VM this long after making it. At least 3600 |
 | `name_prefix` | `crew` | What the VM's name starts with |
-| `ready_timeout_s` | 300 | How long to wait for a VM to be ready |
+| `ready_timeout_s` | 300 | How long making a VM and waiting until it is ready may take |
 | `workspace` | `/workspace` | The folder commands start in; made if it is missing |
 | `env` | none | Variables set for every command. The agent can read them |
 
